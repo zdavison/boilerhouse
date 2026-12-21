@@ -29,6 +29,37 @@ func ClaimTokenSecretName(claimName string) string {
 	return "claim-key-" + claimName
 }
 
+// claimTokenSecretMeta builds a token Secret's metadata.
+//
+// The one label is claimtoken.LabelAPIToken="true" — the selector, a constant.
+// Tenant, workload and claim ride ANNOTATIONS: each is a name the caller chose,
+// a label value is capped at 63 characters, and nothing selects these Secrets by
+// those values. Extracted so that invariant is testable without a control plane.
+func claimTokenSecretMeta(
+	claim *v1alpha1.BoilerhouseClaim,
+	secretName string,
+	scopes []string,
+	expiresAt string,
+) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:      secretName,
+		Namespace: claim.Namespace,
+		Labels: map[string]string{
+			claimtoken.LabelAPIToken: "true",
+		},
+		Annotations: map[string]string{
+			claimtoken.AnnotationScopes:    strings.Join(scopes, ","),
+			claimtoken.AnnotationExpiresAt: expiresAt,
+			claimtoken.AnnotationTenant:    claim.Spec.TenantId,
+			claimtoken.AnnotationWorkload:  claim.Spec.WorkloadRef,
+			claimtoken.AnnotationClaim:     claim.Name,
+		},
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(claim, v1alpha1.GroupVersion.WithKind("BoilerhouseClaim")),
+		},
+	}
+}
+
 // ensureClaimToken idempotently provisions the Secret backing a scoped API
 // token for the given Claim.
 //
@@ -64,24 +95,8 @@ func (r *ClaimReconciler) ensureClaimToken(
 
 	expiresAt := time.Now().UTC().Add(TokenTTL).Format(time.RFC3339)
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: claim.Namespace,
-			Labels: map[string]string{
-				claimtoken.LabelAPIToken: "true",
-				claimtoken.LabelTenant:   claim.Spec.TenantId,
-				claimtoken.LabelWorkload: claim.Spec.WorkloadRef,
-				claimtoken.LabelClaim:    claim.Name,
-			},
-			Annotations: map[string]string{
-				claimtoken.AnnotationScopes:    strings.Join(scopes, ","),
-				claimtoken.AnnotationExpiresAt: expiresAt,
-			},
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(claim, v1alpha1.GroupVersion.WithKind("BoilerhouseClaim")),
-			},
-		},
-		Type: corev1.SecretTypeOpaque,
+		ObjectMeta: claimTokenSecretMeta(claim, secretName, scopes, expiresAt),
+		Type:       corev1.SecretTypeOpaque,
 		Data: map[string][]byte{
 			claimtoken.DataKey: []byte(token),
 		},

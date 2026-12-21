@@ -197,15 +197,26 @@ func (s *TokenStore) onDelete(obj interface{}) {
 	s.mu.Unlock()
 }
 
+// secretMeta reads one identity value off a token Secret: the annotation it is
+// written to, falling back to the legacy label. The fallback is what keeps tokens
+// minted before the annotation move authenticating — a live Secret outlives the
+// rollout that changes where its identity is stored.
+func secretMeta(sec *corev1.Secret, annotation, legacyLabel string) string {
+	if v := sec.Annotations[annotation]; v != "" {
+		return v
+	}
+	return sec.Labels[legacyLabel]
+}
+
 // secretToAuth decodes a token Secret's labels/annotations into an AuthContext
 // and returns the hard-expiry time. A zero expiresAt indicates the Secret did
 // not carry an expiry annotation.
 func secretToAuth(sec *corev1.Secret) (AuthContext, time.Time) {
 	ac := AuthContext{
 		Kind:     AuthScoped,
-		TenantID: sec.Labels[claimtoken.LabelTenant],
-		Workload: sec.Labels[claimtoken.LabelWorkload],
-		ClaimID:  sec.Labels[claimtoken.LabelClaim],
+		TenantID: secretMeta(sec, claimtoken.AnnotationTenant, claimtoken.LabelTenant),
+		Workload: secretMeta(sec, claimtoken.AnnotationWorkload, claimtoken.LabelWorkload),
+		ClaimID:  secretMeta(sec, claimtoken.AnnotationClaim, claimtoken.LabelClaim),
 		Scopes:   parseScopeCSV(sec.Annotations[claimtoken.AnnotationScopes]),
 	}
 	var exp time.Time

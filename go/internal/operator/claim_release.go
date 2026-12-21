@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -39,8 +40,14 @@ func (r *ClaimReconciler) releaseClaim(ctx context.Context, claim *v1alpha1.Boil
 			if err := r.Get(ctx, wlKey, &wl); err == nil {
 				if wl.Spec.Filesystem != nil && len(wl.Spec.Filesystem.OverlayDirs) > 0 {
 					if err := r.extractWithRetry(ctx, pod.Name, tenantId, workloadRef, wl.Spec.Filesystem.OverlayDirs); err != nil {
-						ctrl.LoggerFrom(ctx).Error(err, "extracting snapshot on release after retries — keeping pod alive", "tenant", tenantId, "workload", workloadRef)
-						return r.markReleaseFailed(ctx, claim, fmt.Sprintf("snapshot extract failed: %v", err))
+						// Retrying cannot shrink an archive over the cap, so release
+						// without a snapshot instead of failing the release.
+						if errors.Is(err, ErrSnapshotTooLarge) {
+							ctrl.LoggerFrom(ctx).Error(err, "snapshot skipped on release — archive over the limit; releasing anyway", "tenant", tenantId, "workload", workloadRef)
+						} else {
+							ctrl.LoggerFrom(ctx).Error(err, "extracting snapshot on release after retries — keeping pod alive", "tenant", tenantId, "workload", workloadRef)
+							return r.markReleaseFailed(ctx, claim, fmt.Sprintf("snapshot extract failed: %v", err))
+						}
 					}
 				}
 			}
@@ -153,19 +160,25 @@ func (r *ClaimReconciler) handleDeletion(ctx context.Context, claim *v1alpha1.Bo
 		if idleAction == "hibernate" && r.Snapshots != nil {
 			if wl.Spec.Filesystem != nil && len(wl.Spec.Filesystem.OverlayDirs) > 0 {
 				if err := r.extractWithRetry(ctx, pod.Name, tenantId, workloadRef, wl.Spec.Filesystem.OverlayDirs); err != nil {
-					// If the pod vanished mid-extract a snapshot is impossible, so
-					// proceed with deletion rather than holding the finalizer forever:
-					// retrying can never succeed and wedges the claim (Active with no
-					// pod — a phantom that also blocks any same-name recreate). Skip
-					// the snapshot ONLY when the recheck positively confirms the pod
-					// is gone — a lookup error tells us nothing, so hold the
-					// finalizer and retry rather than risk silent data loss.
-					p, lookupErr := r.findTenantPod(ctx, ns, tenantId, workloadRef)
-					if lookupErr != nil || p != nil {
-						ctrl.LoggerFrom(ctx).Error(err, "extracting snapshot on deletion after retries — holding finalizer", "tenant", tenantId, "workload", workloadRef, "podLookupErr", lookupErr)
-						return reconcile.Result{RequeueAfter: releaseFailedRequeue}, nil
+					// Retrying cannot shrink an archive over the cap, so delete
+					// without a snapshot instead of holding the finalizer.
+					if errors.Is(err, ErrSnapshotTooLarge) {
+						ctrl.LoggerFrom(ctx).Error(err, "snapshot skipped on deletion — archive over the limit; proceeding with cleanup", "tenant", tenantId, "workload", workloadRef)
+					} else {
+						// If the pod vanished mid-extract a snapshot is impossible, so
+						// proceed with deletion rather than holding the finalizer forever:
+						// retrying can never succeed and wedges the claim (Active with no
+						// pod — a phantom that also blocks any same-name recreate). Skip
+						// the snapshot ONLY when the recheck positively confirms the pod
+						// is gone — a lookup error tells us nothing, so hold the
+						// finalizer and retry rather than risk silent data loss.
+						p, lookupErr := r.findTenantPod(ctx, ns, tenantId, workloadRef)
+						if lookupErr != nil || p != nil {
+							ctrl.LoggerFrom(ctx).Error(err, "extracting snapshot on deletion after retries — holding finalizer", "tenant", tenantId, "workload", workloadRef, "podLookupErr", lookupErr)
+							return reconcile.Result{RequeueAfter: releaseFailedRequeue}, nil
+						}
+						ctrl.LoggerFrom(ctx).Info("snapshot skipped on deletion — pod gone; proceeding with cleanup", "tenant", tenantId, "workload", workloadRef)
 					}
-					ctrl.LoggerFrom(ctx).Info("snapshot skipped on deletion — pod gone; proceeding with cleanup", "tenant", tenantId, "workload", workloadRef)
 				}
 			}
 		}

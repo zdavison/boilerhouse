@@ -12,7 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -41,6 +43,15 @@ type ClaimReconciler struct {
 	// retries on the release path. Length == attempt count. Defaults to
 	// defaultExtractRetryBackoff when nil/empty. Tests pass short delays.
 	ExtractRetryBackoff []time.Duration
+	// Workers is how many different claims reconcile at once. 0 means
+	// defaultClaimWorkers.
+	Workers int
+	// ReconcileTimeout bounds one reconcile of one claim. 0 means
+	// defaultClaimReconcileTimeout.
+	ReconcileTimeout time.Duration
+	// Shard is the slice of claims this replica reconciles. The zero value owns
+	// every claim.
+	Shard ClaimShard
 }
 
 // apiServiceURL returns the configured API URL or a namespace-aware default.
@@ -123,6 +134,19 @@ func (r *ClaimReconciler) handleNewClaim(ctx context.Context, req reconcile.Requ
 		return r.setClaimError(ctx, claim, "workload not ready")
 	}
 
+	// Ensure the scoped API-token Secret on EVERY reconcile, not only in
+	// coldBoot. A resume/re-reconcile can find an existing Pod stuck Pending on a
+	// MISSING token Secret (e.g. the Secret was GC'd with a prior claim
+	// generation while the Pod lingered), and the "existing Pod" branch below
+	// then waits on that Pending Pod forever — never reaching coldBoot, the only
+	// other place that provisions the token. Provisioning here (idempotent: it
+	// returns the existing Secret or creates it) heals that Pod: the kubelet
+	// retries CreateContainerConfigError and starts once the Secret appears.
+	// disabled (scopes ["none"]) → no Secret, nothing to heal.
+	if _, _, err := r.ensureClaimToken(ctx, claim, &wl); err != nil {
+		return reconcile.Result{}, fmt.Errorf("ensuring claim token: %w", err)
+	}
+
 	tenantId := claim.Spec.TenantId
 	workloadRef := claim.Spec.WorkloadRef
 	ns := claim.Namespace
@@ -171,8 +195,28 @@ func (r *ClaimReconciler) setClaimError(ctx context.Context, claim *v1alpha1.Boi
 }
 
 // SetupWithManager registers the ClaimReconciler with the controller manager.
+// Claims reconcile in parallel, each under a deadline, so one claim stuck on a
+// slow or hung pod holds one worker for a bounded time.
 func (r *ClaimReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.BoilerhouseClaim{}).
+		WithEventFilter(predicate.NewPredicateFuncs(func(o client.Object) bool {
+			return r.Shard.Owns(o.GetNamespace(), o.GetName())
+		})).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// controllerOptions is the claim controller's concurrency and per-reconcile
+// deadline, with defaults filled in.
+func (r *ClaimReconciler) controllerOptions() controller.Options {
+	workers := r.Workers
+	if workers < 1 {
+		workers = defaultClaimWorkers
+	}
+	timeout := r.ReconcileTimeout
+	if timeout <= 0 {
+		timeout = defaultClaimReconcileTimeout
+	}
+	return controller.Options{MaxConcurrentReconciles: workers, ReconciliationTimeout: timeout}
 }

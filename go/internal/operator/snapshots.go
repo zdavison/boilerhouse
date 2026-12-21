@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -28,27 +31,35 @@ const (
 	snapshotsPVCSize      = "50Gi"
 	snapshotsMountPath    = "/snapshots"
 	snapshotHelperUID     = int64(65534) // nobody
+
+	// defaultMaxSnapshotBytes caps one snapshot archive, so one large workspace
+	// cannot fill the shared snapshots PVC or hold a claim's finalizer for long.
+	defaultMaxSnapshotBytes = int64(8) << 30 // 8 GiB
 )
 
-// hashArchive returns the lowercase hex sha256 of the given bytes.
-func hashArchive(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
+// ErrSnapshotTooLarge reports an archive over the configured cap. Retrying
+// cannot make a workspace smaller, so the claim reconciler releases or deletes
+// the claim without a snapshot instead of retrying.
+var ErrSnapshotTooLarge = errors.New("snapshot archive exceeds the configured limit")
+
+// cappedWriter counts the bytes written through it and fails any write that
+// would take the total past max (0 means no cap). exceeded records the breach,
+// because the write error comes back wrapped by the exec stream.
+type cappedWriter struct {
+	w        io.Writer
+	max      int64
+	n        int64
+	exceeded bool
 }
 
-// verifyArchive returns nil if sha (lowercase hex, possibly whitespace-padded)
-// matches sha256(archive). Used by InjectSnapshot to detect partial writes or
-// PVC-level corruption before streaming into a tenant pod.
-func verifyArchive(archive []byte, sha string) error {
-	want := strings.TrimSpace(sha)
-	if want == "" {
-		return fmt.Errorf("missing checksum")
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if c.max > 0 && c.n+int64(len(p)) > c.max {
+		c.exceeded = true
+		return 0, fmt.Errorf("%w (%d bytes)", ErrSnapshotTooLarge, c.max)
 	}
-	got := hashArchive(archive)
-	if got != want {
-		return fmt.Errorf("checksum mismatch: want %s, got %s", want, got)
-	}
-	return nil
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // Snapshotter abstracts overlay snapshot storage so the claim reconciler can
@@ -68,6 +79,43 @@ type SnapshotManager struct {
 	k8s        client.Client
 	restConfig *rest.Config
 	clientset  *kubernetes.Clientset
+
+	// MaxArchiveBytes caps one snapshot archive; 0 means the default. Exported so
+	// the operator can size it per deployment and tests can set it small.
+	MaxArchiveBytes int64
+
+	// ExecTimeout bounds one exec into a pod; 0 means defaultSnapshotExecTimeout.
+	ExecTimeout time.Duration
+
+	// exec runs a command in a pod. nil means an exec through the API server;
+	// tests set it to stand in for the pods.
+	exec func(ctx context.Context, podName string, command []string, stdin io.Reader, stdout, stderr io.Writer) error
+}
+
+// execTimeout is the effective per-exec bound.
+func (s *SnapshotManager) execTimeout() time.Duration {
+	if s.ExecTimeout > 0 {
+		return s.ExecTimeout
+	}
+	return defaultSnapshotExecTimeout
+}
+
+// maxArchiveBytes is the effective cap.
+func (s *SnapshotManager) maxArchiveBytes() int64 {
+	if s.MaxArchiveBytes > 0 {
+		return s.MaxArchiveBytes
+	}
+	return defaultMaxSnapshotBytes
+}
+
+// ParseMaxSnapshotBytes reads MAX_SNAPSHOT_BYTES. A missing, malformed or
+// non-positive value means the default, never "no cap".
+func ParseMaxSnapshotBytes(v string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n <= 0 {
+		return defaultMaxSnapshotBytes
+	}
+	return n
 }
 
 // NewSnapshotManager creates a new SnapshotManager for the given namespace.
@@ -90,8 +138,15 @@ func NewSnapshotManager(namespace string, k8s client.Client, restConfig *rest.Co
 // podExec runs a command inside a pod over the in-cluster API using client-go's
 // SPDY remotecommand executor — the in-process equivalent of `kubectl exec`,
 // needing no external binary or kubeconfig. stdin/stdout/stderr are attached
-// only when non-nil; a non-zero command exit returns an error.
+// only when non-nil; a non-zero command exit returns an error. Each exec ends
+// by execTimeout or the caller's deadline, whichever is sooner, so an exec into
+// a hung pod returns.
 func (s *SnapshotManager) podExec(ctx context.Context, podName string, command []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, s.execTimeout())
+	defer cancel()
+	if s.exec != nil {
+		return s.exec(ctx, podName, command, stdin, stdout, stderr)
+	}
 	if s.clientset == nil {
 		return fmt.Errorf("pod exec unavailable: no rest config")
 	}
@@ -120,37 +175,74 @@ func snapshotSHAPath(tenantId, workloadName string) string {
 	return snapshotPath(tenantId, workloadName) + ".sha256"
 }
 
-// ExtractAndStore extracts overlay directories from a running Pod and stores
-// the resulting tar.gz archive in the snapshots PVC.
+// ExtractAndStore streams a tar.gz of overlayDirs from a running Pod into the
+// snapshots PVC. The archive flows tenant pod -> operator -> helper pod through
+// a pipe, so the operator holds one buffer whatever the size of the workspace.
+// It is written to a .tmp file and moved into place with its checksum only once
+// the stream completes, so a failed stream never replaces a good snapshot.
 func (s *SnapshotManager) ExtractAndStore(ctx context.Context, podName, tenantId, workloadName string, overlayDirs []string) error {
 	if len(overlayDirs) == 0 {
 		return nil
 	}
+	if err := s.ensureHelperPod(ctx); err != nil {
+		return fmt.Errorf("ensuring helper pod: %w", err)
+	}
 
-	// 1. Extract overlay from the tenant Pod as a tar.gz archive on stdout.
+	path := snapshotPath(tenantId, workloadName)
+	shaPath := snapshotSHAPath(tenantId, workloadName)
+	dir := fmt.Sprintf("%s/%s", snapshotsMountPath, tenantId)
+
+	pr, pw := io.Pipe()
+	hasher := sha256.New()
+	counted := &cappedWriter{w: io.MultiWriter(pw, hasher), max: s.maxArchiveBytes()}
+
 	tarArgs := append([]string{"tar", "czf", "-", "-C", "/"}, stripLeadingSlashes(overlayDirs)...)
-	var archive bytes.Buffer
-	var stderr bytes.Buffer
-	if err := s.podExec(ctx, podName, tarArgs, nil, &archive, &stderr); err != nil {
-		return fmt.Errorf("extract overlay from pod %s: %w (stderr: %s)", podName, err, stderr.String())
+	var tarStderr bytes.Buffer
+	tarDone := make(chan error, 1)
+	go func() {
+		err := s.podExec(ctx, podName, tarArgs, nil, counted, &tarStderr)
+		// Closing the pipe with tar's result ends the helper's read.
+		_ = pw.CloseWithError(err)
+		tarDone <- err
+	}()
+
+	var writeStderr bytes.Buffer
+	writeScript := fmt.Sprintf("set -e; mkdir -p %s; cat > %s.tmp", dir, path)
+	writeErr := s.podExec(ctx, snapshotHelperPodName, []string{"sh", "-c", writeScript}, pr, nil, &writeStderr)
+	// Closing the pipe with the helper's result ends tar's write, so the
+	// goroutine always returns.
+	_ = pr.CloseWithError(writeErr)
+	tarErr := <-tarDone
+
+	var streamErr error
+	switch {
+	case counted.exceeded:
+		// Going over the cap fails both execs. Report the cap, because only it
+		// says that retrying cannot help.
+		streamErr = fmt.Errorf("%w: %s is over %d bytes", ErrSnapshotTooLarge, path, s.maxArchiveBytes())
+	case tarErr != nil:
+		streamErr = fmt.Errorf("extract overlay from pod %s: %w (stderr: %s)", podName, tarErr, tarStderr.String())
+	case writeErr != nil:
+		streamErr = fmt.Errorf("writing snapshot %s: %w (stderr: %s)", path, writeErr, writeStderr.String())
+	}
+	if streamErr != nil || counted.n == 0 {
+		// Nothing to commit. Remove the .tmp file: a partial archive can be
+		// gigabytes on the shared PVC.
+		_ = s.podExec(ctx, snapshotHelperPodName, []string{"rm", "-f", path + ".tmp"}, nil, nil, nil)
+		return streamErr
 	}
 
-	if archive.Len() == 0 {
-		return nil // nothing to store
+	// Write the checksum sidecar and move both files into place. tenantId and
+	// workloadName are CRD-validated names and the checksum is hex, so they are
+	// safe in the shell line.
+	sum := hex.EncodeToString(hasher.Sum(nil))
+	commit := fmt.Sprintf("set -e; printf '%%s' %s > %s.tmp; mv %s.tmp %s; mv %s.tmp %s",
+		sum, shaPath, path, path, shaPath, shaPath)
+	var commitStderr bytes.Buffer
+	if err := s.podExec(ctx, snapshotHelperPodName, []string{"sh", "-c", commit}, nil, nil, &commitStderr); err != nil {
+		return fmt.Errorf("committing snapshot %s: %w (stderr: %s)", path, err, commitStderr.String())
 	}
-
-	// 2. Write the archive + sha256 sidecar atomically to the snapshots PVC.
-	return s.writeToSnapshotsPVC(ctx, tenantId, workloadName, archive.Bytes())
-}
-
-// readSnapshotChecksum returns the stored sha256 hex for a tenant's snapshot,
-// or an error if the sidecar is missing.
-func (s *SnapshotManager) readSnapshotChecksum(ctx context.Context, tenantId, workloadName string) (string, error) {
-	raw, err := s.readFromSnapshotsPVC(ctx, snapshotSHAPath(tenantId, workloadName))
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(raw)), nil
+	return nil
 }
 
 // HasSnapshot checks whether a snapshot archive exists for the given tenant+workload.
@@ -162,43 +254,61 @@ func (s *SnapshotManager) HasSnapshot(ctx context.Context, tenantId, workloadNam
 	return s.fileExistsInPVC(ctx, path)
 }
 
-// InjectSnapshot reads a snapshot from the PVC and injects it into a running Pod
-// via kubectl exec tar extract. The sha256 sidecar is verified before any bytes
-// stream into the tenant pod — a mismatch or missing sidecar fails the inject
-// so the claim reconciler can retry.
+// InjectSnapshot streams a snapshot from the PVC into a running Pod and unpacks
+// it there. The sha256 sidecar is checked inside the helper Pod before any byte
+// reaches the tenant; a mismatch or missing sidecar fails the inject so the
+// claim reconciler can retry. A missing or empty archive restores nothing.
 func (s *SnapshotManager) InjectSnapshot(ctx context.Context, podName, tenantId, workloadName string) error {
+	if err := s.ensureHelperPod(ctx); err != nil {
+		return fmt.Errorf("ensuring helper pod: %w", err)
+	}
 	path := snapshotPath(tenantId, workloadName)
+	shaPath := snapshotSHAPath(tenantId, workloadName)
 
-	// 1. Read the archive from the snapshots PVC.
-	archive, err := s.readFromSnapshotsPVC(ctx, path)
-	if err != nil {
-		return fmt.Errorf("read snapshot: %w", err)
+	// 1. Verify in the helper Pod, where the archive is. The archive is then
+	// streamed, so the operator could not hash it before tar starts writing.
+	verify := fmt.Sprintf(
+		"if [ ! -s '%s' ]; then echo empty; exit 0; fi; "+
+			"if [ ! -f '%s' ]; then echo 'missing checksum sidecar' >&2; exit 1; fi; "+
+			"want=$(cat '%s'); got=$(sha256sum '%s' | cut -d' ' -f1); "+
+			"if [ \"$want\" != \"$got\" ]; then echo \"checksum mismatch: want $want got $got\" >&2; exit 1; fi; "+
+			"echo ok",
+		path, shaPath, shaPath, path)
+	var vOut, vStderr bytes.Buffer
+	if err := s.podExec(ctx, snapshotHelperPodName, []string{"sh", "-c", verify}, nil, &vOut, &vStderr); err != nil {
+		return fmt.Errorf("verifying snapshot %s: %w (stderr: %s)", path, err, vStderr.String())
 	}
-	if len(archive) == 0 {
-		return nil
+	if strings.TrimSpace(vOut.String()) != "ok" {
+		return nil // missing or empty: nothing to restore
 	}
 
-	// 1b. Verify integrity against the sidecar checksum.
-	sha, err := s.readSnapshotChecksum(ctx, tenantId, workloadName)
-	if err != nil {
-		return fmt.Errorf("read snapshot checksum: %w", err)
-	}
-	if err := verifyArchive(archive, sha); err != nil {
-		return fmt.Errorf("snapshot %s: %w", path, err)
-	}
-
-	// 2. Inject into the target Pod.
+	// 2. Stream helper Pod -> operator -> tenant Pod through a pipe.
 	// --no-same-owner + --no-same-permissions: skip restoring uid/gid/mode on
 	// pre-existing directories (e.g. /workspace, /home/claude) that were created
 	// by the container image with different perms. Without these flags, tar
 	// fails with "Cannot utime / Cannot change mode: Operation not permitted".
-	var stderr bytes.Buffer
-	if err := s.podExec(ctx, podName,
-		[]string{"tar", "xzf", "-", "-C", "/", "--no-same-owner", "--no-same-permissions"},
-		bytes.NewReader(archive), nil, &stderr); err != nil {
-		return fmt.Errorf("inject snapshot into pod %s: %w (stderr: %s)", podName, err, stderr.String())
-	}
+	pr, pw := io.Pipe()
+	var catStderr bytes.Buffer
+	catDone := make(chan error, 1)
+	go func() {
+		err := s.podExec(ctx, snapshotHelperPodName, []string{"cat", path}, nil, pw, &catStderr)
+		_ = pw.CloseWithError(err)
+		catDone <- err
+	}()
 
+	var tarStderr bytes.Buffer
+	injectErr := s.podExec(ctx, podName,
+		[]string{"tar", "xzf", "-", "-C", "/", "--no-same-owner", "--no-same-permissions"},
+		pr, nil, &tarStderr)
+	_ = pr.CloseWithError(injectErr)
+	catErr := <-catDone
+
+	if injectErr != nil {
+		return fmt.Errorf("inject snapshot into pod %s: %w (stderr: %s)", podName, injectErr, tarStderr.String())
+	}
+	if catErr != nil {
+		return fmt.Errorf("reading snapshot %s: %w (stderr: %s)", path, catErr, catStderr.String())
+	}
 	return nil
 }
 
@@ -340,56 +450,6 @@ func (s *SnapshotManager) ensureHelperPod(ctx context.Context) error {
 		return fmt.Errorf("creating helper pod: %w", err)
 	}
 	return nil
-}
-
-// writeToSnapshotsPVC atomically writes the archive + sha256 sidecar for a
-// tenant/workload snapshot. The archive is first streamed to "<path>.tmp" and
-// the checksum to "<path>.sha256.tmp", then both are renamed into place in a
-// single shell invocation. A partial stream therefore never replaces a
-// previously-good snapshot.
-func (s *SnapshotManager) writeToSnapshotsPVC(ctx context.Context, tenantId, workloadName string, data []byte) error {
-	if err := s.ensureHelperPod(ctx); err != nil {
-		return fmt.Errorf("ensuring helper pod: %w", err)
-	}
-
-	path := snapshotPath(tenantId, workloadName)
-	shaPath := snapshotSHAPath(tenantId, workloadName)
-	dir := fmt.Sprintf("/snapshots/%s", tenantId)
-	sum := hashArchive(data)
-
-	// tenantId/workloadName are CRD-validated to DNS-safe characters (no
-	// quotes or shell metacharacters), so shell-interpolating them into the
-	// one-liner below is safe. The checksum is hex, also safe.
-	script := fmt.Sprintf(
-		"set -e; mkdir -p %s; cat > %s.tmp; printf '%%s' %s > %s.tmp; mv %s.tmp %s; mv %s.tmp %s",
-		dir,
-		path,
-		sum, shaPath,
-		path, path,
-		shaPath, shaPath,
-	)
-
-	var stderr bytes.Buffer
-	if err := s.podExec(ctx, snapshotHelperPodName, []string{"sh", "-c", script},
-		bytes.NewReader(data), nil, &stderr); err != nil {
-		return fmt.Errorf("writing snapshot %s: %w (stderr: %s)", path, err, stderr.String())
-	}
-
-	return nil
-}
-
-// readFromSnapshotsPVC reads a file from the snapshots PVC via the helper Pod.
-func (s *SnapshotManager) readFromSnapshotsPVC(ctx context.Context, path string) ([]byte, error) {
-	if err := s.ensureHelperPod(ctx); err != nil {
-		return nil, fmt.Errorf("ensuring helper pod: %w", err)
-	}
-
-	var out bytes.Buffer
-	var stderr bytes.Buffer
-	if err := s.podExec(ctx, snapshotHelperPodName, []string{"cat", path}, nil, &out, &stderr); err != nil {
-		return nil, fmt.Errorf("reading %s: %w (stderr: %s)", path, err, stderr.String())
-	}
-	return out.Bytes(), nil
 }
 
 // fileExistsInPVC checks if a file exists in the snapshots PVC via the helper Pod.

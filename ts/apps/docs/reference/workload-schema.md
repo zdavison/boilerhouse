@@ -103,7 +103,7 @@ resources:
 | `memoryMb` | integer | yes |
 | `diskGb` | integer | yes |
 
-These map to Pod resource requests and limits.
+These map to Pod resource requests and limits. `diskGb` becomes an `ephemeral-storage` request with no limit, so a growing workspace is not evicted for passing it; `0` sets no request.
 
 ---
 
