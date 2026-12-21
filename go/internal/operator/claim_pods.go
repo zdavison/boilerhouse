@@ -3,15 +3,21 @@ package operator
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/zdavison/boilerhouse/go/internal/envoy"
 
 	v1alpha1 "github.com/zdavison/boilerhouse/go/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+// poolConflictRequeue is the wait before a claim that lost a pool pod to
+// another claim looks for a different one.
+const poolConflictRequeue = time.Second
 
 // findTenantPod finds a Pod with the given tenant and workload labels.
 func (r *ClaimReconciler) findTenantPod(ctx context.Context, ns, tenantId, workloadRef string) (*corev1.Pod, error) {
@@ -67,6 +73,10 @@ func (r *ClaimReconciler) claimFromPool(ctx context.Context, claim *v1alpha1.Boi
 	poolPod.Labels[LabelTenant] = tenantId
 	poolPod.Labels[LabelPoolStatus] = "acquired"
 	if err := r.Update(ctx, poolPod); err != nil {
+		if apierrors.IsConflict(err) {
+			// Another claim took this pod first. Try again for a different one.
+			return reconcile.Result{RequeueAfter: poolConflictRequeue}, nil
+		}
 		return reconcile.Result{}, fmt.Errorf("relabeling pool pod: %w", err)
 	}
 

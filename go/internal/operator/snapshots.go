@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -82,6 +83,17 @@ type SnapshotManager struct {
 	// MaxArchiveBytes caps one snapshot archive; 0 means the default. Exported so
 	// the operator can size it per deployment and tests can set it small.
 	MaxArchiveBytes int64
+
+	// ExecTimeout bounds one exec into a pod; 0 means defaultSnapshotExecTimeout.
+	ExecTimeout time.Duration
+}
+
+// execTimeout is the effective per-exec bound.
+func (s *SnapshotManager) execTimeout() time.Duration {
+	if s.ExecTimeout > 0 {
+		return s.ExecTimeout
+	}
+	return defaultSnapshotExecTimeout
 }
 
 // maxArchiveBytes is the effective cap.
@@ -122,11 +134,15 @@ func NewSnapshotManager(namespace string, k8s client.Client, restConfig *rest.Co
 // podExec runs a command inside a pod over the in-cluster API using client-go's
 // SPDY remotecommand executor — the in-process equivalent of `kubectl exec`,
 // needing no external binary or kubeconfig. stdin/stdout/stderr are attached
-// only when non-nil; a non-zero command exit returns an error.
+// only when non-nil; a non-zero command exit returns an error. Each exec ends
+// by execTimeout or the caller's deadline, whichever is sooner, so an exec into
+// a hung pod returns.
 func (s *SnapshotManager) podExec(ctx context.Context, podName string, command []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if s.clientset == nil {
 		return fmt.Errorf("pod exec unavailable: no rest config")
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.execTimeout())
+	defer cancel()
 	req := s.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").Name(podName).Namespace(s.namespace).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
