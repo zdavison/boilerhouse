@@ -86,6 +86,10 @@ type SnapshotManager struct {
 
 	// ExecTimeout bounds one exec into a pod; 0 means defaultSnapshotExecTimeout.
 	ExecTimeout time.Duration
+
+	// exec runs a command in a pod. nil means an exec through the API server;
+	// tests set it to stand in for the pods.
+	exec func(ctx context.Context, podName string, command []string, stdin io.Reader, stdout, stderr io.Writer) error
 }
 
 // execTimeout is the effective per-exec bound.
@@ -138,11 +142,14 @@ func NewSnapshotManager(namespace string, k8s client.Client, restConfig *rest.Co
 // by execTimeout or the caller's deadline, whichever is sooner, so an exec into
 // a hung pod returns.
 func (s *SnapshotManager) podExec(ctx context.Context, podName string, command []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, s.execTimeout())
+	defer cancel()
+	if s.exec != nil {
+		return s.exec(ctx, podName, command, stdin, stdout, stderr)
+	}
 	if s.clientset == nil {
 		return fmt.Errorf("pod exec unavailable: no rest config")
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.execTimeout())
-	defer cancel()
 	req := s.clientset.CoreV1().RESTClient().Post().
 		Resource("pods").Name(podName).Namespace(s.namespace).SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
