@@ -63,9 +63,16 @@ func TestClaimToken_ColdBootProvisionsTokenAndInjectsEnv(t *testing.T) {
 		types.NamespacedName{Name: ClaimTokenSecretName("tok-claim"), Namespace: "default"},
 		&sec))
 	assert.Equal(t, "true", sec.Labels[claimtoken.LabelAPIToken])
-	assert.Equal(t, "alice", sec.Labels[LabelTenant])
-	assert.Equal(t, "tok-wl", sec.Labels[LabelWorkload])
-	assert.Equal(t, "tok-claim", sec.Labels[claimtoken.LabelClaim])
+	// Identity rides annotations: a label value is capped at 63 characters and
+	// a long claim name pushed these over it, which had the API server reject
+	// the Secret outright.
+	assert.Equal(t, "alice", sec.Annotations[claimtoken.AnnotationTenant])
+	assert.Equal(t, "tok-wl", sec.Annotations[claimtoken.AnnotationWorkload])
+	assert.Equal(t, "tok-claim", sec.Annotations[claimtoken.AnnotationClaim])
+	// LabelAPIToken is the only label, and it is the selector the API lists by.
+	assert.NotContains(t, sec.Labels, LabelTenant)
+	assert.NotContains(t, sec.Labels, LabelWorkload)
+	assert.NotContains(t, sec.Labels, claimtoken.LabelClaim)
 	assert.NotEmpty(t, sec.Annotations[claimtoken.AnnotationScopes])
 	assert.NotEmpty(t, sec.Annotations[claimtoken.AnnotationExpiresAt])
 	assert.Len(t, sec.Data[claimtoken.DataKey], 64) // 32 random bytes, hex-encoded
