@@ -84,6 +84,10 @@ func main() {
 	}
 
 	snapshots := operator.NewSnapshotManager(namespace, mgr.GetClient(), mgr.GetConfig())
+	// Caps one snapshot archive (bytes). The archive streams through the
+	// operator, so this bounds the shared snapshots PVC rather than the
+	// operator's memory. Unset or unreadable means the built-in default.
+	snapshots.MaxArchiveBytes = operator.ParseMaxSnapshotBytes(os.Getenv("MAX_SNAPSHOT_BYTES"))
 
 	if err := (&operator.ClaimReconciler{
 		Client:    mgr.GetClient(),
