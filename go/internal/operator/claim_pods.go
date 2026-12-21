@@ -153,8 +153,13 @@ func (r *ClaimReconciler) createTenantPod(ctx context.Context, claim *v1alpha1.B
 		return nil, fmt.Errorf("translating workload: %w", err)
 	}
 
-	// Create ConfigMap before Pod if sidecar is injected.
+	// Create ConfigMap before Pod if sidecar is injected. Its name carries the
+	// instance id, so every pod build makes a new one; the claim owns it so the
+	// set is collected when the claim goes away rather than living forever.
 	if result.ConfigMap != nil {
+		if err := ctrl.SetControllerReference(claim, result.ConfigMap, r.Scheme); err != nil {
+			return nil, fmt.Errorf("owning proxy configmap: %w", err)
+		}
 		if err := r.Create(ctx, result.ConfigMap); err != nil {
 			return nil, fmt.Errorf("creating proxy configmap: %w", err)
 		}
