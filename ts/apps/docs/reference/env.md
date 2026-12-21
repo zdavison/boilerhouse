@@ -27,6 +27,13 @@ Complete reference of all environment variables used by Boilerhouse. The Go rewr
 | `HEALTH_PORT` | `8081` | Health/readiness probe port |
 | `LEADER_ELECT` | `true` | Enable leader election via Kubernetes `Lease`. Set to `"false"` to disable. |
 | `WORKLOADS_DIR` | — | Directory containing Dockerfiles referenced by `image.dockerfile` in workload specs. Only required if you use Dockerfile-based workload images. |
+| `WATCH_NAMESPACES` | — | Comma-separated namespaces the operator's informer cache covers. Empty keeps the cache cluster-wide. Set it on a shared cluster, where a cluster-wide cache of Pods, ConfigMaps and Secrets is most of the operator's memory. |
+| `MAX_SNAPSHOT_BYTES` | `8589934592` (8 GiB) | Cap on one snapshot archive. Over the cap the snapshot is skipped (and logged) and the release or deletion goes ahead. A malformed value means the default. |
+| `SNAPSHOT_EXEC_TIMEOUT` | `15m` | Deadline for one exec into a pod (snapshot extract or inject). A Go duration. |
+| `CLAIM_WORKERS` | `8` | Claims reconciled in parallel. |
+| `CLAIM_RECONCILE_TIMEOUT` | `60m` | Deadline for one claim reconcile. A Go duration. |
+| `CLAIM_SHARDS` | `1` | Split claims across this many operator replicas by a hash of namespace/name. Each shard has its own leader lease (`boilerhouse-operator-shard-<n>`); only shard 0 runs the workload, pool and trigger controllers. |
+| `CLAIM_SHARD` | `0` | This replica's shard index, from 0 to `CLAIM_SHARDS`-1. Required when `CLAIM_SHARDS` is above 1. The operator does not start if either value is invalid. |
 
 ## Trigger Gateway (`cmd/trigger`)
 

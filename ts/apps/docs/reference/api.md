@@ -97,6 +97,22 @@ Delete a workload.
 
 **Response:** `{ "status": "deleted" }`
 
+### `PUT /api/v1/workloads/{name}/credentials`
+
+Set the per-domain headers the egress proxy injects for this workload. The values are stored in a `Secret` (`wlcred-<name>`, owned by the workload) and `spec.network.credentials` references them by `secretKeyRef`, so no value lands in the Workload spec. `GET` on the workload never returns an inline literal value. Re-sending replaces the stored values; an empty list clears them and deletes the Secret.
+
+**Body:**
+
+```json
+{
+  "credentials": [
+    { "domain": "api.example.com", "headers": [{ "name": "Authorization", "value": "Bearer ..." }] }
+  ]
+}
+```
+
+**Response:** `{ "status": "ok", "domains": 1 }`
+
 ### `GET /api/v1/workloads/{name}/snapshots`
 
 List snapshot archives for a workload.
