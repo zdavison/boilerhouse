@@ -175,6 +175,29 @@ func TestExtractAndStore_TarFailureIsNotCommitted(t *testing.T) {
 	}
 }
 
+// A failed stream removes its partial .tmp file, which can be gigabytes on the
+// shared PVC.
+func TestExtractAndStore_FailureRemovesThePartialArchive(t *testing.T) {
+	for name, tar := range map[string]func(context.Context, io.Writer) error{
+		"over the cap": func(_ context.Context, out io.Writer) error {
+			return writeInChunks(out, bytes.Repeat([]byte("x"), 64<<10))
+		},
+		"tar fails": func(_ context.Context, out io.Writer) error {
+			_, _ = out.Write([]byte("partial"))
+			return errors.New("tar failed")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pods := &fakePods{tar: tar, receive: receiveAll(&bytes.Buffer{})}
+			sm := newFakeSnapshotManager(t, pods)
+			sm.MaxArchiveBytes = 16 << 10
+
+			require.Error(t, extractWithin(t, sm, 10*time.Second))
+			assert.Contains(t, pods.commands(), "rm -f /snapshots/alice/wl.tar.gz.tmp")
+		})
+	}
+}
+
 // A helper that stops reading must end the tar side too, or its goroutine
 // blocks on the pipe for ever.
 func TestExtractAndStore_HelperFailureEndsTheStream(t *testing.T) {

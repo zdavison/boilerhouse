@@ -214,21 +214,22 @@ func (s *SnapshotManager) ExtractAndStore(ctx context.Context, podName, tenantId
 	_ = pr.CloseWithError(writeErr)
 	tarErr := <-tarDone
 
-	// Going over the cap fails both execs. Report the cap, because only it says
-	// that retrying cannot help.
-	if counted.exceeded {
-		return fmt.Errorf("%w: %s is over %d bytes", ErrSnapshotTooLarge, path, s.maxArchiveBytes())
+	var streamErr error
+	switch {
+	case counted.exceeded:
+		// Going over the cap fails both execs. Report the cap, because only it
+		// says that retrying cannot help.
+		streamErr = fmt.Errorf("%w: %s is over %d bytes", ErrSnapshotTooLarge, path, s.maxArchiveBytes())
+	case tarErr != nil:
+		streamErr = fmt.Errorf("extract overlay from pod %s: %w (stderr: %s)", podName, tarErr, tarStderr.String())
+	case writeErr != nil:
+		streamErr = fmt.Errorf("writing snapshot %s: %w (stderr: %s)", path, writeErr, writeStderr.String())
 	}
-	if tarErr != nil {
-		return fmt.Errorf("extract overlay from pod %s: %w (stderr: %s)", podName, tarErr, tarStderr.String())
-	}
-	if writeErr != nil {
-		return fmt.Errorf("writing snapshot %s: %w (stderr: %s)", path, writeErr, writeStderr.String())
-	}
-	if counted.n == 0 {
-		// tar wrote nothing, so there is nothing to store.
+	if streamErr != nil || counted.n == 0 {
+		// Nothing to commit. Remove the .tmp file: a partial archive can be
+		// gigabytes on the shared PVC.
 		_ = s.podExec(ctx, snapshotHelperPodName, []string{"rm", "-f", path + ".tmp"}, nil, nil, nil)
-		return nil
+		return streamErr
 	}
 
 	// Write the checksum sidecar and move both files into place. tenantId and
