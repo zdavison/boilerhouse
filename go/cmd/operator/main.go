@@ -2,11 +2,13 @@ package main
 
 import (
 	"os"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -47,6 +49,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                  scheme,
+		Cache:                   cacheOptions(os.Getenv("WATCH_NAMESPACES")),
 		LeaderElection:          leaderElect,
 		LeaderElectionID:        "boilerhouse-operator",
 		LeaderElectionNamespace: namespace,
@@ -115,4 +118,25 @@ func main() {
 		log.Error(err, "operator exited with error")
 		os.Exit(1)
 	}
+}
+
+// cacheOptions scopes the manager's informer cache to the namespaces named in
+// WATCH_NAMESPACES (comma-separated). The manager's client is cache-backed, so
+// the first read of a Pod, ConfigMap or Secret otherwise starts an informer
+// over every such object in the cluster.
+//
+// An empty value keeps the cache cluster-wide, which is the historical
+// behaviour and what a multi-namespace deployment needs.
+func cacheOptions(watch string) cache.Options {
+	opts := cache.Options{}
+	namespaces := map[string]cache.Config{}
+	for _, ns := range strings.Split(watch, ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			namespaces[ns] = cache.Config{}
+		}
+	}
+	if len(namespaces) > 0 {
+		opts.DefaultNamespaces = namespaces
+	}
+	return opts
 }
